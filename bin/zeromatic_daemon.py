@@ -17,6 +17,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -90,6 +91,12 @@ SMS_LLAMAR = os.environ.get("SMS_LLAMAR", "1").strip().lower() not in {
 }
 # Segundos tras marcar antes de reproducir el TTS (timbre + descolgar)
 SMS_CALL_WAIT = float(os.environ.get("SMS_CALL_WAIT", "22"))
+# Prefijos de Caller-ID a rechazar (coma-separados). P. ej. 400 → cuelga + email.
+BLOCK_CALL_PREFIXES = [
+    p.strip()
+    for p in os.environ.get("BLOCK_CALL_PREFIXES", "400").split(",")
+    if p.strip()
+]
 
 
 def resolve_modem_type() -> str:
@@ -917,6 +924,80 @@ def normalize_caller(raw: str) -> str:
     return raw.strip()
 
 
+def caller_digits(raw: str) -> str:
+    return re.sub(r"\D", "", raw or "")
+
+
+def is_blocked_caller(raw: str) -> bool:
+    """True si el Caller-ID (dígitos) empieza por un prefijo bloqueado (p. ej. 400).
+
+    Acepta formatos +34400… / 0034400… / 400….
+    """
+    if not BLOCK_CALL_PREFIXES:
+        return False
+    d = caller_digits(raw)
+    if not d:
+        return False
+    candidates = [d]
+    if d.startswith("00") and len(d) > 2:
+        candidates.append(d[2:])
+    for c in list(candidates):
+        if c.startswith("34") and len(c) > 9:
+            candidates.append(c[2:])
+    for c in candidates:
+        for pref in BLOCK_CALL_PREFIXES:
+            if c.startswith(pref):
+                return True
+    return False
+
+
+_last_blocked_notify: tuple[str, float] = ("", 0.0)
+
+
+def notify_blocked_call(caller: str) -> None:
+    """Envía el aviso por correo en segundo plano (no bloquea el módem)."""
+
+    def _run() -> None:
+        try:
+            bin_dir = str(INSTALL_ROOT / "bin")
+            if bin_dir not in sys.path:
+                sys.path.insert(0, bin_dir)
+            from send_mail import send_blocked_call_alert  # noqa: WPS433
+
+            send_blocked_call_alert(caller)
+            logging.info("Aviso llamada bloqueada enviado (%s)", caller)
+        except Exception:
+            logging.exception("No se pudo enviar aviso de llamada bloqueada")
+
+    threading.Thread(target=_run, name="blocked-call-mail", daemon=True).start()
+
+
+def reject_blocked_call(modem, caller: str) -> bool:
+    """Si el número está bloqueado: cuelga sin contestar y avisa por mail.
+
+    Devuelve True si se rechazó la llamada.
+    """
+    global _last_blocked_notify
+    if not is_blocked_caller(caller):
+        return False
+    logging.warning(
+        "Llamada bloqueada (prefijo %s): %s — cuelgo sin contestar",
+        ",".join(BLOCK_CALL_PREFIXES),
+        caller,
+    )
+    try:
+        modem.hangup()
+    except Exception:
+        logging.exception("Hangup de llamada bloqueada falló")
+    digits = caller_digits(caller)
+    now = time.time()
+    # Evitar N correos si el módem reenvía CLIP/CLCC tras el ATH
+    if digits != _last_blocked_notify[0] or now - _last_blocked_notify[1] > 45.0:
+        _last_blocked_notify = (digits, now)
+        notify_blocked_call(caller)
+    return True
+
+
 def load_called_id() -> str:
     """Número de esta línea (Called-ID), desde env o email.env."""
     for key in ("CALLED_ID", "LINE_NUMBER"):
@@ -1351,9 +1432,10 @@ def main_gsm() -> int:
 
         need = max(1, RINGS_TO_ANSWER)
         logging.info(
-            "Esperando llamadas/SMS GSM (RING %d; SMS→%s)…",
+            "Esperando llamadas/SMS GSM (RING %d; SMS→%s; bloqueo prefijos=%s)…",
             need,
             SMS_MAIL_TO or "(MAIL_TO)",
+            ",".join(BLOCK_CALL_PREFIXES) or "(ninguno)",
         )
         # Vaciar bandeja pendiente al arrancar
         if SMS_FORWARD:
@@ -1391,6 +1473,11 @@ def main_gsm() -> int:
             extracted = parse_caller_from_urc(text)
             if extracted:
                 caller = extracted
+                if reject_blocked_call(modem, caller):
+                    caller = ""
+                    rings = 0
+                    last_clcc_poll = time.time()
+                    continue
             if etype == "sms":
                 idx = modem.parse_cmti_index(text)
                 logging.info(
@@ -1413,6 +1500,11 @@ def main_gsm() -> int:
                     if not caller:
                         caller = modem.fetch_caller_id()
                         logging.info("Caller-ID (fetch): %s", caller or "?")
+                    if reject_blocked_call(modem, caller):
+                        caller = ""
+                        rings = 0
+                        last_clcc_poll = time.time()
+                        continue
                     seize_and_play_gsm(modem, caller)
                     caller = ""
                     rings = 0
@@ -1475,6 +1567,11 @@ def main_conexant() -> int:
             if etype == "vcon" or (
                 etype == "line" and ("VCON" in text.upper() or text.upper().startswith("CONNECT"))
             ):
+                if reject_blocked_call(modem, caller):
+                    caller = ""
+                    rings = 0
+                    noise_hits = 0
+                    continue
                 logging.info("VCON → locución (caller=%s)", caller or "?")
                 seize_and_play(modem, caller, already_answered=True)
                 caller = ""
@@ -1493,6 +1590,11 @@ def main_conexant() -> int:
                 )
                 # En España el CLIP suele llegar entre el 1.º y el 2.º timbre.
                 if rings >= max(1, RINGS_TO_ANSWER):
+                    if reject_blocked_call(modem, caller):
+                        caller = ""
+                        rings = 0
+                        noise_hits = 0
+                        continue
                     seize_and_play(modem, caller, already_answered=False)
                     caller = ""
                     rings = 0
@@ -1515,6 +1617,9 @@ def main_conexant() -> int:
                 if "NMBR" in u and "=" in text:
                     caller = text.split("=", 1)[1].strip()
                     logging.info("Caller-ID: %s", caller)
+                    if reject_blocked_call(modem, caller):
+                        caller = ""
+                        rings = 0
                 elif u.startswith("DATE=") or u.startswith("TIME=") or u.startswith("NAME="):
                     logging.info("CID: %s", text.strip()[:80])
                 elif u not in {"OK"}:

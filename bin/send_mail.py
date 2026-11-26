@@ -94,6 +94,29 @@ def send_sms_forward(sender: str, when: str, text: str, mail_to: str | None = No
     send_gmail(subject, body, mail_to=to_addr, cfg=cfg)
 
 
+def send_blocked_call_alert(caller: str, mail_to: str | None = None) -> None:
+    """Aviso: llamada rechazada por prefijo (p. ej. 400…)."""
+    cfg = load_env()
+    to_addr = (mail_to or "").strip() or cfg.get("MAIL_TO", "").strip()
+    if not to_addr:
+        raise RuntimeError("MAIL_TO no configurado")
+    number = (caller or "").strip() or "desconocido"
+    line = (
+        cfg.get("LINE_NUMBER", "").strip()
+        or cfg.get("CALLED_ID", "").strip()
+        or "no configurado"
+    )
+    subject = f"[Zeromatic] Llamada bloqueada de {number}"
+    body = (
+        "Zeromatic ha rechazado una llamada entrante.\n\n"
+        f"Número que llama: {number}\n"
+        f"Línea (Called-ID): {line}\n"
+        "Motivo: el número empieza por un prefijo bloqueado (p. ej. 400).\n"
+        "Acción: se ha colgado sin contestar.\n"
+    )
+    send_gmail(subject, body, mail_to=to_addr, cfg=cfg)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", default="")
@@ -103,10 +126,19 @@ def main() -> int:
     ap.add_argument("--sms-time", default="", help="Marca de tiempo del SMS")
     ap.add_argument("--sms-text", default="", help="Cuerpo del SMS")
     ap.add_argument("--sms-text-file", default="", help="Fichero con el cuerpo del SMS")
+    ap.add_argument(
+        "--blocked-caller",
+        default="",
+        help="Aviso de llamada rechazada (prefijo bloqueado)",
+    )
     ap.add_argument("--mail-to", default="", help="Destino (override)")
     args = ap.parse_args()
 
     try:
+        if args.blocked_caller:
+            send_blocked_call_alert(args.blocked_caller, mail_to=args.mail_to or None)
+            return 0
+
         if args.sms_from or args.sms_text or args.sms_text_file:
             text = args.sms_text
             if args.sms_text_file:
@@ -115,7 +147,10 @@ def main() -> int:
             return 0
 
         if not args.meta or not args.transcript:
-            print("Faltan --meta/--transcript (o modo --sms-from)", file=sys.stderr)
+            print(
+                "Faltan --meta/--transcript (o modo --sms-from / --blocked-caller)",
+                file=sys.stderr,
+            )
             return 2
 
         cfg = load_env()
